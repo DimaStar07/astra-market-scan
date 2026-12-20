@@ -145,35 +145,42 @@
   }
 
   // ---------- Запрос к прокси ----------
+  // Сеть бывает рваной (школьный Wi-Fi до Netlify): 1 попытка = не дольше timeoutMs, всего до 3 попыток.
+  function fetchWithTimeout(url, opts, timeoutMs) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+  }
+
   async function scanRequest(images, opts = {}) {
-    const body = {
+    const body = JSON.stringify({
       images: images.map((b64) => ({ data: b64 })),
       model: opts.model || state.model,
       mode: opts.mode || state.mode,
-    };
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 25000);
+    });
+    const fast = (opts.model || state.model) !== 'deepseek-v4-flash';
+    const perTry = fast ? 8000 : 16000;
+    const attempts = opts.attempts || 3;
     const t0 = performance.now();
-    let res;
-    try {
-      res = await fetch(state.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-    } catch (e) {
-      clearTimeout(timer);
-      throw new Error(e.name === 'AbortError' ? 'Таймаут запроса' : 'Нет связи с сервером');
+    let lastErr = null;
+    for (let a = 0; a < attempts; a++) {
+      if (a > 0) await new Promise((r) => setTimeout(r, 250));
+      let res;
+      try {
+        res = await fetchWithTimeout(state.endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }, perTry);
+      } catch (e) {
+        lastErr = new Error(e.name === 'AbortError' ? 'Нет ответа от сервера' : 'Нет связи с сервером');
+        continue;
+      }
+      const txt = await res.text().catch(() => '');
+      let j;
+      try { j = JSON.parse(txt); } catch { lastErr = new Error('Сервер вернул не JSON: ' + txt.slice(0, 60)); continue; }
+      if (res.status >= 500) { lastErr = new Error(j.message || ('HTTP ' + res.status)); continue; }
+      if (!res.ok || j.error) throw new Error(j.message || j.error || ('HTTP ' + res.status));
+      j._ms = Math.round(performance.now() - t0);
+      return j;
     }
-    clearTimeout(timer);
-    const ms = Math.round(performance.now() - t0);
-    const txt = await res.text();
-    let j;
-    try { j = JSON.parse(txt); } catch { throw new Error('Сервер вернул не JSON: ' + txt.slice(0, 80)); }
-    if (!res.ok || j.error) throw new Error(j.message || j.error || ('HTTP ' + res.status));
-    j._ms = ms;
-    return j;
+    throw lastErr || new Error('Сеть недоступна');
   }
 
   // ---------- Карточка ----------
@@ -364,7 +371,8 @@
   }
 
   async function analyzePhotos(deep) {
-    if (!state.photos.length || state.busy) return;
+    if (!state.photos.length) return;
+    if (state.busy) { clearTimeout(analyzePhotos._t); analyzePhotos._t = setTimeout(() => analyzePhotos(deep), 350); return; }
     state.busy = true;
     const seq = ++state.reqSeq;
     setStatus('busy', (deep ? 'Точный анализ' : 'Смотрю') + (state.photos.length > 1 ? ' · ' + state.photos.length + ' фото…' : '…'));
